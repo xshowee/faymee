@@ -1,6 +1,6 @@
 import Foundation
 
-/// 服务商「百炼原生接口（短音频识别）」的适配器：请求 `{接口地址}/services/aigc/multimodal-generation/generation`
+/// 服务商「百炼原生接口（自定义地址）」下短音频识别模型的适配器：请求 `{接口地址}/services/aigc/multimodal-generation/generation`
 /// （地址已写到这一层时原样用），如 qwen-audio-3.0-asr-flash：音频以 `input_audio` 放进 `input.messages`，
 /// `parameters.format` 必填。只在兼容这套协议的网关上实测过
 ///
@@ -53,7 +53,7 @@ public final class DashScopeMultimodalTranscriber: Transcriber, @unchecked Senda
                 audioData: try Data(contentsOf: chunk.url), format: "m4a", mimeType: "audio/mp4",
                 endpoint: endpoint, context: context, config: config, transport: transport
             )
-            return Self.sentences(from: words ?? [])
+            return DashScopeWords.sentences(from: words ?? [])
         }
     }
 
@@ -68,38 +68,6 @@ public final class DashScopeMultimodalTranscriber: Transcriber, @unchecked Senda
         )
     }
 
-    // MARK: - 断句
-
-    /// 接口回的一个词：文字（英文词带前导空格）、紧跟的标点、毫秒起止
-    struct Word: Equatable {
-        var text: String
-        var punctuation: String
-        var begin: Int
-        var end: Int
-    }
-
-    /// 逐词时间 → 句子：词和标点拆成带时间的 token（标点放在词尾、长度为 0），按句末标点和词间静音断句。
-    /// 只有空格的词并进下一个词的开头，保留中英文之间的空格
-    static func sentences(from words: [Word]) -> [TranscribedSentence] {
-        var tokens: [TimedToken] = []
-        var pendingSpace = ""
-        for word in words {
-            let start = Double(word.begin) / 1000, end = Double(max(word.begin, word.end)) / 1000
-            if word.text.trimmingCharacters(in: .whitespaces).isEmpty {
-                pendingSpace = word.text.isEmpty ? pendingSpace : " "
-            } else {
-                let text = word.text.hasPrefix(" ") ? word.text : pendingSpace + word.text
-                tokens.append(TimedToken(text: text, start: start, end: end))
-                pendingSpace = ""
-            }
-            if !word.punctuation.isEmpty {
-                tokens.append(TimedToken(text: word.punctuation, start: end, end: end))
-            }
-        }
-        // 词的起止是真实的，词间空档就是停顿；不从「长词」推断停顿
-        return SentenceSplitter.split(tokens, inferPauses: false)
-    }
-
     // MARK: - 请求
 
     /// 识别一段音频，返回逐词结果；接口说没识别到字时为 nil
@@ -111,7 +79,7 @@ public final class DashScopeMultimodalTranscriber: Transcriber, @unchecked Senda
         context: String?,
         config: OnlineEndpointConfig,
         transport: any HTTPTransport
-    ) async throws -> [Word]? {
+    ) async throws -> [DashScopeWords.Word]? {
         try Task.checkCancellation()
         var messages: [[String: Any]] = []
         if let context {
@@ -147,12 +115,50 @@ public final class DashScopeMultimodalTranscriber: Transcriber, @unchecked Senda
             }
             throw OnlineAPIError.invalidResponse("识别结果缺少逐词时间（output.sentence.words）")
         }
-        return rawWords.compactMap { item in
+        return DashScopeWords.parse(rawWords)
+    }
+}
+
+/// 百炼识别结果里的逐词时间（多模态短音频识别的 `output.sentence.words`、文件转写结果的 `sentences[].words`）
+enum DashScopeWords {
+    /// 一个词：文字（英文词带前导空格）、紧跟的标点、毫秒起止
+    struct Word: Equatable {
+        var text: String
+        var punctuation: String
+        var begin: Int
+        var end: Int
+    }
+
+    /// `words` 数组 → 词；缺起止时间的词丢掉
+    static func parse(_ raw: [[String: Any]]) -> [Word] {
+        raw.compactMap { item in
             guard let begin = (item["begin_time"] as? NSNumber)?.intValue,
                   let end = (item["end_time"] as? NSNumber)?.intValue
             else { return nil }
             return Word(text: item["text"] as? String ?? "", punctuation: item["punctuation"] as? String ?? "",
                         begin: begin, end: end)
         }
+    }
+
+    /// 逐词时间 → 句子：词和标点拆成带时间的 token（标点放在词尾、长度为 0），按句末标点和词间静音断句。
+    /// 只有空格的词并进下一个词的开头，保留中英文之间的空格
+    static func sentences(from words: [Word]) -> [TranscribedSentence] {
+        var tokens: [TimedToken] = []
+        var pendingSpace = ""
+        for word in words {
+            let start = Double(word.begin) / 1000, end = Double(max(word.begin, word.end)) / 1000
+            if word.text.trimmingCharacters(in: .whitespaces).isEmpty {
+                pendingSpace = word.text.isEmpty ? pendingSpace : " "
+            } else {
+                let text = word.text.hasPrefix(" ") ? word.text : pendingSpace + word.text
+                tokens.append(TimedToken(text: text, start: start, end: end))
+                pendingSpace = ""
+            }
+            if !word.punctuation.isEmpty {
+                tokens.append(TimedToken(text: word.punctuation, start: end, end: end))
+            }
+        }
+        // 词的起止是真实的，词间空档就是停顿；不从「长词」推断停顿
+        return SentenceSplitter.split(tokens, inferPauses: false)
     }
 }

@@ -169,6 +169,17 @@ private final class FakeReference: Transcriber, @unchecked Sendable {
         #expect(merged == [0..<tail.count])
     }
 
+    @Test func 切点落在真正的停顿里_不落在词间短空隙() {
+        let rate = 16_000
+        // 300 秒有声；200 秒处有 0.15 秒的词间空隙，230 秒处有 0.6 秒的停顿（都是全零）
+        var samples = [Float](repeating: 0.1, count: 300 * rate)
+        for i in (200 * rate)..<(200 * rate + rate * 15 / 100) { samples[i] = 0 }
+        for i in (230 * rate)..<(230 * rate + rate * 6 / 10) { samples[i] = 0 }
+        let pieces = ChunkedAudioUpload.chunks(sampleCount: samples.count, samples: samples)
+        let cut = Double(pieces[0].upperBound) / Double(rate)
+        #expect(cut > 230 && cut < 230.6)
+    }
+
     @Test func 无声段不发请求() async throws {
         let transport = FakeHTTPTransport()
         let audio = try makeWAV([(3, 0)])

@@ -1,9 +1,25 @@
 import CryptoKit
 import Foundation
 
-/// 阿里云百炼文件转写适配器：临时 OSS 直传、异步任务提交与轮询拉取分句结果
+/// 阿里云百炼文件转写适配器：异步任务提交与轮询拉取分句结果。录音怎么送上去见 `Delivery`
 public final class DashScopeTranscriber: Transcriber, @unchecked Sendable {
     private static let maxPollDuration: Duration = .seconds(3600)
+
+    /// 录音怎么送到百炼
+    public enum Delivery: Sendable {
+        /// 整段录音经临时 OSS 直传（`uploads?action=getPolicy`），任务里填 `oss://`。官方百炼用这个
+        case ossUpload
+        /// 不走 OSS：按 `ChunkedAudioUpload.Plan.fileTranscription` 切成 20 分钟的段，每段 base64 成
+        /// data URI 填进 `file_urls`，3 段同时提交。给没转发 OSS 上传、热词表接口的网关用
+        /// （服务商「百炼原生接口（自定义地址）」），所以不带热词；逐词时间重新断句；
+        /// 某段没识别到字（`ASR_RESPONSE_HAVE_NO_WORDS`）当作这段没有句子
+        case inlineChunks
+    }
+
+    /// 内联上传时一段 data URI 的上限：网关限请求体 8 MiB，留出 JSON 外壳的余量
+    static let maxInlineBytes = 8 * 1024 * 1024 - 64 * 1024
+    static let inlineConcurrency = 3
+    private static let noWordsCode = "ASR_RESPONSE_HAVE_NO_WORDS"
 
     private struct VocabularyCache {
         let fingerprint: String
@@ -13,6 +29,7 @@ public final class DashScopeTranscriber: Transcriber, @unchecked Sendable {
     private let config: OnlineEndpointConfig
     private let transport: any HTTPTransport
     private let pollInterval: Duration
+    private let delivery: Delivery
     private let cacheLock = NSLock()
     private var vocabularyCache: VocabularyCache?
 
@@ -20,11 +37,13 @@ public final class DashScopeTranscriber: Transcriber, @unchecked Sendable {
     public init(
         config: OnlineEndpointConfig,
         transport: any HTTPTransport,
-        pollInterval: Duration = .seconds(2)
+        pollInterval: Duration = .seconds(2),
+        delivery: Delivery = .ossUpload
     ) {
         self.config = config
         self.transport = transport
         self.pollInterval = pollInterval
+        self.delivery = delivery
     }
 
     /// 快速校验配置完整性，百炼在线转写无需下载本地模型
@@ -38,7 +57,8 @@ public final class DashScopeTranscriber: Transcriber, @unchecked Sendable {
     public static func testConnection(
         config: OnlineEndpointConfig,
         transport: any HTTPTransport,
-        pollInterval: Duration = .seconds(1)
+        pollInterval: Duration = .seconds(1),
+        delivery: Delivery = .ossUpload
     ) async throws {
         try Task.checkCancellation()
         try config.validateReady()
@@ -46,7 +66,8 @@ public final class DashScopeTranscriber: Transcriber, @unchecked Sendable {
             let transcriber = DashScopeTranscriber(
                 config: config,
                 transport: transport,
-                pollInterval: pollInterval
+                pollInterval: pollInterval,
+                delivery: delivery
             )
             try await transcriber.prepare { _ in }
             _ = try await transcriber.transcribe(audio: wavURL, hotwords: []) { _ in }
@@ -68,6 +89,10 @@ public final class DashScopeTranscriber: Transcriber, @unchecked Sendable {
         let apiBase = try Self.resolveAPIBaseURL(from: config.trimmedBaseURL)
         let model = config.trimmedModel
         let apiKey = config.trimmedAPIKey
+        if delivery == .inlineChunks {
+            return try await transcribeInline(audio: audio, apiBase: apiBase, model: model, apiKey: apiKey,
+                                              progress: progress)
+        }
 
         progress(0.05)
         let policy = try await fetchUploadPolicy(apiBase: apiBase, model: model, apiKey: apiKey)
@@ -86,17 +111,46 @@ public final class DashScopeTranscriber: Transcriber, @unchecked Sendable {
         )
         progress(0.45)
 
-        let transcriptionURL = try await pollTaskUntilSucceeded(
+        guard let transcriptionURL = try await pollTaskUntilSucceeded(
             apiBase: apiBase,
             taskID: taskID,
             apiKey: apiKey,
             progress: progress
-        )
+        ) else { return [] }
         progress(0.95)
 
         let sentences = try await fetchAndParseTranscript(from: transcriptionURL)
         progress(1.0)
         return sentences
+    }
+
+    // MARK: - 内联上传（网关）
+
+    private func transcribeInline(
+        audio: URL,
+        apiBase: URL,
+        model: String,
+        apiKey: String,
+        progress: @escaping (Double) -> Void
+    ) async throws -> [TranscribedSentence] {
+        try await ChunkedAudioUpload.transcribe(
+            audio: audio, plan: .fileTranscription, concurrency: Self.inlineConcurrency, progress: progress
+        ) { [self] chunk in
+            let dataURI = "data:audio/mp4;base64,\(try Data(contentsOf: chunk.url).base64EncodedString())"
+            guard dataURI.utf8.count <= Self.maxInlineBytes else {
+                throw OnlineAPIError.invalidConfiguration("切段后的音频仍超过网关 8 MiB 的请求上限")
+            }
+            let response = try await sendTaskSubmission(
+                apiBase: apiBase, model: model, apiKey: apiKey, fileURL: dataURI,
+                contextText: nil, vocabularyID: nil
+            )
+            try response.checkSuccess()
+            let taskID = try extractTaskID(from: response.data)
+            guard let url = try await pollTaskUntilSucceeded(
+                apiBase: apiBase, taskID: taskID, apiKey: apiKey, progress: { _ in }
+            ) else { return [] }
+            return try await fetchAndParseTranscript(from: url, splitByWords: true)
+        }
     }
 
     // MARK: - Step 1: Upload Policy
@@ -208,7 +262,7 @@ public final class DashScopeTranscriber: Transcriber, @unchecked Sendable {
             apiBase: apiBase,
             model: model,
             apiKey: apiKey,
-            ossURL: ossURL,
+            fileURL: ossURL,
             contextText: contextText,
             vocabularyID: vocabularyID
         )
@@ -220,7 +274,7 @@ public final class DashScopeTranscriber: Transcriber, @unchecked Sendable {
                 apiBase: apiBase,
                 model: model,
                 apiKey: apiKey,
-                ossURL: ossURL,
+                fileURL: ossURL,
                 contextText: nil,
                 vocabularyID: nil
             )
@@ -329,14 +383,14 @@ public final class DashScopeTranscriber: Transcriber, @unchecked Sendable {
         apiBase: URL,
         model: String,
         apiKey: String,
-        ossURL: String,
+        fileURL: String,
         contextText: String?,
         vocabularyID: String?
     ) async throws -> HTTPResponse {
         try Task.checkCancellation()
         let url = apiBase.appendingPathComponent("services/audio/asr/transcription")
         let isQwen = Self.isQwenModel(model)
-        let input: [String: Any] = isQwen ? ["file_url": ossURL] : ["file_urls": [ossURL]]
+        let input: [String: Any] = isQwen ? ["file_url": fileURL] : ["file_urls": [fileURL]]
         var payload: [String: Any] = [
             "model": model,
             "input": input,
@@ -350,7 +404,9 @@ public final class DashScopeTranscriber: Transcriber, @unchecked Sendable {
 
         var headers = authHeaders(apiKey: apiKey, contentType: "application/json")
         headers["X-DashScope-Async"] = "enable"
-        headers["X-DashScope-OssResourceResolve"] = "enable"
+        if fileURL.hasPrefix("oss://") {
+            headers["X-DashScope-OssResourceResolve"] = "enable"
+        }
 
         return try await transport.send(HTTPRequest(
             method: "POST",
@@ -381,7 +437,7 @@ public final class DashScopeTranscriber: Transcriber, @unchecked Sendable {
         taskID: String,
         apiKey: String,
         progress: @escaping (Double) -> Void
-    ) async throws -> URL {
+    ) async throws -> URL? {
         let pollURL = apiBase.appendingPathComponent("tasks").appendingPathComponent(taskID)
         let deadline = ContinuousClock.now + Self.maxPollDuration
         var pollCount = 0
@@ -410,6 +466,11 @@ public final class DashScopeTranscriber: Transcriber, @unchecked Sendable {
             }
 
             let status = rawStatus.uppercased()
+            // 内联上传时，某段没识别到字算这段为空（任务或子任务 FAILED 且带这个码）
+            if delivery == .inlineChunks, status == "SUCCEEDED" || status == "FAILED",
+               String(decoding: response.data, as: UTF8.self).contains(Self.noWordsCode) {
+                return nil
+            }
             switch status {
             case "SUCCEEDED":
                 return try extractTranscriptionURL(from: output)
@@ -470,7 +531,8 @@ public final class DashScopeTranscriber: Transcriber, @unchecked Sendable {
         return "云端转写任务执行失败"
     }
 
-    private func fetchAndParseTranscript(from url: URL) async throws -> [TranscribedSentence] {
+    private func fetchAndParseTranscript(from url: URL,
+                                         splitByWords: Bool = false) async throws -> [TranscribedSentence] {
         try Task.checkCancellation()
         let response = try await transport.send(HTTPRequest(
             method: "GET",
@@ -481,10 +543,13 @@ public final class DashScopeTranscriber: Transcriber, @unchecked Sendable {
         try response.checkSuccess()
 
         let json = try parseJSONObject(from: response.data, context: "转写结果文件")
-        return try Self.parseTranscriptJSON(json)
+        return try Self.parseTranscriptJSON(json, splitByWords: splitByWords)
     }
 
-    static func parseTranscriptJSON(_ json: [String: Any]) throws -> [TranscribedSentence] {
+    /// - Parameter splitByWords: 每句都带逐词时间时，按词时间重新断句（fun-asr 一句常常二十多秒）
+    static func parseTranscriptJSON(_ json: [String: Any],
+                                    splitByWords: Bool = false) throws -> [TranscribedSentence] {
+        if splitByWords, let resplit = sentencesFromWords(json) { return resplit }
         let channelObjects: [[String: Any]]
         if let transcripts = json["transcripts"] as? [[String: Any]] {
             channelObjects = transcripts
@@ -526,6 +591,22 @@ public final class DashScopeTranscriber: Transcriber, @unchecked Sendable {
         return collected
             .sorted { ($0.sentence.start, $0.sentence.end, $0.offset) < ($1.sentence.start, $1.sentence.end, $1.offset) }
             .map(\.sentence)
+    }
+
+    /// 每个声道的每一句都带 `words` 时，各声道的词连起来按词时间断句，再按时间合并；否则 nil
+    private static func sentencesFromWords(_ json: [String: Any]) -> [TranscribedSentence]? {
+        guard let transcripts = json["transcripts"] as? [[String: Any]], !transcripts.isEmpty else { return nil }
+        var result: [TranscribedSentence] = []
+        for channel in transcripts {
+            let sentences = channel["sentences"] as? [[String: Any]] ?? []
+            var words: [DashScopeWords.Word] = []
+            for sentence in sentences {
+                guard let raw = sentence["words"] as? [[String: Any]], !raw.isEmpty else { return nil }
+                words += DashScopeWords.parse(raw)
+            }
+            result += DashScopeWords.sentences(from: words)
+        }
+        return result.sorted { ($0.start, $0.end) < ($1.start, $1.end) }
     }
 
     // MARK: - Helpers

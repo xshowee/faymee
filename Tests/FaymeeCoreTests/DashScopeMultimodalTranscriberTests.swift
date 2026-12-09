@@ -72,7 +72,7 @@ private let noWords: [String: Any] = ["code": "CLIENT_ERROR", "message": "ASR_RE
     }
 
     @Test func 逐词时间断句_标点跟在词后_停顿处断开_保留中英文空格() {
-        let sentences = DashScopeMultimodalTranscriber.sentences(from: [
+        let sentences = DashScopeWords.sentences(from: [
             .init(text: "我们", punctuation: "", begin: 1000, end: 1200),
             .init(text: "下周", punctuation: "", begin: 1200, end: 1500),
             .init(text: "用", punctuation: "", begin: 1500, end: 1600),

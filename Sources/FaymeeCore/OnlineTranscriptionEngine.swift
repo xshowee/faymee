@@ -12,7 +12,12 @@ public enum OnlineTranscriptionEngine {
         case .dashScope:
             DashScopeTranscriber(config: config, transport: transport)
         case .dashScopeNative:
-            DashScopeMultimodalTranscriber(config: config, transport: transport)
+            switch nativeAPI(for: config) {
+            case .fileTranscription:
+                DashScopeTranscriber(config: config, transport: transport, delivery: .inlineChunks)
+            case .shortAudio:
+                DashScopeMultimodalTranscriber(config: config, transport: transport)
+            }
         case .custom where ChatAudioTranscriber.handles(config):
             ChatAudioTranscriber(
                 config: config,
@@ -66,7 +71,15 @@ public enum OnlineTranscriptionEngine {
                 pollInterval: dashScopePollInterval
             )
         case .dashScopeNative:
-            try await DashScopeMultimodalTranscriber.testConnection(config: config, transport: transport)
+            switch nativeAPI(for: config) {
+            case .fileTranscription:
+                try await DashScopeTranscriber.testConnection(
+                    config: config, transport: transport, pollInterval: dashScopePollInterval,
+                    delivery: .inlineChunks
+                )
+            case .shortAudio:
+                try await DashScopeMultimodalTranscriber.testConnection(config: config, transport: transport)
+            }
         case .custom where ChatAudioTranscriber.handles(config):
             try await ChatAudioTranscriber.testConnection(config: config, transport: transport)
         case .openAI, .groq, .custom:
@@ -75,6 +88,21 @@ public enum OnlineTranscriptionEngine {
                 transport: transport
             )
         }
+    }
+}
+
+extension OnlineTranscriptionEngine {
+    /// 「百炼原生接口（自定义地址）」下一个模型走哪个接口
+    enum NativeAPI: Equatable {
+        /// 异步文件转写（`services/audio/asr/transcription` + `tasks/{id}`）
+        case fileTranscription
+        /// 多模态生成接口上的短音频识别
+        case shortAudio
+    }
+
+    /// 目前只在网关上实测过 fun-asr 走文件转写；paraformer、*-filetrans 等没试过，先不分过去
+    static func nativeAPI(for config: OnlineEndpointConfig) -> NativeAPI {
+        config.trimmedModel.lowercased().hasPrefix("fun-asr") ? .fileTranscription : .shortAudio
     }
 }
 

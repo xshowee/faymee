@@ -1,19 +1,29 @@
 import AVFoundation
 import Foundation
 
-/// 只收几分钟音频的在线识别接口共用的「切段上传」流程（`ChatAudioTranscriber`、`DashScopeMultimodalTranscriber`）：
+/// 录音要随请求体上传、且单次长度或大小受限的在线识别共用的「切段上传」流程
+/// （`ChatAudioTranscriber`、`DashScopeMultimodalTranscriber`、内联上传的 `DashScopeTranscriber`）：
 ///
-/// 1. 整场录音解码成 16 kHz 单声道，按静音切成 ≤ 240 秒的段
-///    （qwen3-asr-flash、qwen-audio-3.0-asr-flash 实测单次都要 < 300 秒，网关还可能限请求体 8 MiB）
+/// 1. 整场录音解码成 16 kHz 单声道，按静音切成不超过 `Plan.maxSeconds` 的段
 /// 2. 近乎无声的段跳过（模型会编出「You.」，或直接报「没有识别到字」）
-/// 3. 其余每段写成 16 kHz 单声道 32 kbps AAC（m4a，240 秒约 1 MB），交给 `recognize` 识别
+/// 3. 其余每段写成 16 kHz 单声道 32 kbps AAC（m4a，每分钟约 0.24 MB），交给 `recognize` 识别
 /// 4. 每段识别出的句子时间相对段开头，平移到整场后按段的先后拼起来
 enum ChunkedAudioUpload {
-    /// 每段最长 240 秒：离 300 秒的上限留足余量
-    static let maxChunkSeconds: TimeInterval = 240
-    /// 切点在一段开头之后 180–240 秒之间找最安静处
-    static let searchFromSeconds: TimeInterval = 180
-    /// 尾巴短于 5 秒就并进上一段（并完 ≤ 245 秒，仍在上限内）
+    /// 每段多长、切点在哪找
+    struct Plan: Sendable {
+        /// 每段最长秒数
+        var maxSeconds: TimeInterval
+        /// 切点在一段开头之后 searchFromSeconds 到 maxSeconds 之间找最安静处
+        var searchFromSeconds: TimeInterval
+
+        /// 短音频识别（qwen3-asr-flash、qwen-audio-3.0-asr-flash 实测单次都要 < 300 秒）：240 秒一段，约 1 MB
+        static let shortAudio = Plan(maxSeconds: 240, searchFromSeconds: 180)
+        /// 网关上的文件转写（fun-asr，整段 base64 放进请求体，网关限 8 MiB）：20 分钟一段，
+        /// AAC 约 4.4 MB、base64 后约 5.8 MB
+        static let fileTranscription = Plan(maxSeconds: 1200, searchFromSeconds: 1080)
+    }
+
+    /// 尾巴短于 5 秒就并进上一段（并完仍离上限有余量）
     static let minTailSeconds: TimeInterval = 5
     /// 整段峰值低于它当作无声（约 -60 dBFS）
     static let silencePeak: Float = 0.001
@@ -34,6 +44,7 @@ enum ChunkedAudioUpload {
     /// 切段、编码，再以至多 `concurrency` 段同时调用 `recognize`；返回整场的句子（时间单调不减）
     static func transcribe(
         audio: URL,
+        plan: Plan = .shortAudio,
         concurrency: Int,
         progress: @escaping (Double) -> Void,
         recognize: @escaping @Sendable (Chunk) async throws -> [TranscribedSentence]
@@ -45,7 +56,7 @@ enum ChunkedAudioUpload {
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let chunks = try await encodeChunks(of: audio, into: tempDir, progress: progress)
+        let chunks = try await encodeChunks(of: audio, plan: plan, into: tempDir, progress: progress)
         let base = decodeShare + encodeShare
         progress(base)
         guard !chunks.isEmpty else {
@@ -87,12 +98,12 @@ enum ChunkedAudioUpload {
     }
 
     /// 解码整场录音、切段、跳过无声段，其余写成 AAC。写完即释放解码出的样本
-    private static func encodeChunks(of audio: URL, into dir: URL,
+    private static func encodeChunks(of audio: URL, plan: Plan, into dir: URL,
                                      progress: @escaping (Double) -> Void) async throws -> [Chunk] {
         let flag = CancelFlag()
         return try await withTaskCancellationHandler {
             let samples = try SherpaOnnxDiarizer.decode(audio, flag: flag) { progress($0 * decodeShare) }
-            let pieces = chunks(sampleCount: samples.count, samples: samples)
+            let pieces = chunks(sampleCount: samples.count, samples: samples, plan: plan)
             let rate = Double(SpeechSegmentation.sampleRate)
             var result: [Chunk] = []
             for (index, piece) in pieces.enumerated() {
@@ -109,18 +120,16 @@ enum ChunkedAudioUpload {
         }
     }
 
-    /// 整场录音切成送进接口的段（16 kHz 样本下标）。切点挑窗口内能量最低的 0.1 秒中点，避免切在字中间
-    static func chunks(sampleCount: Int, samples: [Float]) -> [Range<Int>] {
+    /// 整场录音切成送进接口的段（16 kHz 样本下标）。切点挑窗口内能量最低的 0.5 秒的中点，避免切在字中间
+    static func chunks(sampleCount: Int, samples: [Float], plan: Plan = .shortAudio) -> [Range<Int>] {
         guard sampleCount > 0 else { return [] }
         let rate = Double(SpeechSegmentation.sampleRate)
-        let maxLength = Int(maxChunkSeconds * rate)
-        let searchFrom = Int(searchFromSeconds * rate)
+        let maxLength = Int(plan.maxSeconds * rate)
+        let searchFrom = Int(plan.searchFromSeconds * rate)
         var pieces: [Range<Int>] = []
         var start = 0
         while sampleCount - start > maxLength {
-            let cut = SpeechSegmentation.quietestPoint(
-                in: (start + searchFrom)..<(start + maxLength), samples: samples
-            )
+            let cut = quietestPause(in: (start + searchFrom)..<(start + maxLength), samples: samples)
             pieces.append(start..<cut)
             start = cut
         }
@@ -130,6 +139,33 @@ enum ChunkedAudioUpload {
             pieces.append(start..<sampleCount)
         }
         return pieces
+    }
+
+    /// 找切点用的静音长度：0.5 秒，每 0.05 秒挪一次。
+    /// 只比 0.1 秒会挑中词与词之间的短空隙（实测 0.17 秒），切口两边的字容易丢；0.5 秒只会落在真正的停顿里
+    static let pauseFrame = 8000
+    static let pauseHop = 800
+
+    /// 窗口内能量最低的 `pauseFrame` 长一段的中点（并列时取最早的）。用平方和的前缀和，一次扫完
+    static func quietestPause(in window: Range<Int>, samples: [Float]) -> Int {
+        let lower = window.lowerBound, upper = min(window.upperBound, samples.count)
+        guard upper - lower > pauseFrame else { return (lower + upper) / 2 }
+        var prefix = [Double](repeating: 0, count: upper - lower + 1)
+        for i in lower..<upper {
+            prefix[i - lower + 1] = prefix[i - lower] + Double(samples[i] * samples[i])
+        }
+        var best = 0
+        var bestEnergy = Double.infinity
+        var k = 0
+        while k + pauseFrame <= upper - lower {
+            let energy = prefix[k + pauseFrame] - prefix[k]
+            if energy < bestEnergy {
+                bestEnergy = energy
+                best = k
+            }
+            k += pauseHop
+        }
+        return lower + best + pauseFrame / 2
     }
 
     private static func peak(_ samples: ArraySlice<Float>) -> Float {

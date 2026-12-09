@@ -10,8 +10,9 @@ public enum EngineMode: String, Codable, CaseIterable, Hashable, Sendable {
 /// 在线会后转写服务商预设
 public enum OnlineTranscriptionProvider: String, Codable, CaseIterable, Hashable, Sendable {
     case dashScope
-    /// 百炼原生多模态生成接口上的短音频识别（如 qwen-audio-3.0-asr-flash），回逐词时间。
-    /// 目前只在兼容这套协议的网关上实测过，官方百炼的请求、返回格式与之不同，所以没有默认地址
+    /// 自己填地址的百炼原生协议服务（如兼容百炼的公司网关），按模型走不同接口：fun-asr 走异步文件转写
+    /// （录音以 data URI 内联上传），其余走多模态生成接口的短音频识别（如 qwen-audio-3.0-asr-flash）。
+    /// 只在这样的网关上实测过，和官方百炼在上传方式、请求与返回格式上都有出入，所以没有默认地址
     case dashScopeNative
     case openAI
     case groq
@@ -20,7 +21,7 @@ public enum OnlineTranscriptionProvider: String, Codable, CaseIterable, Hashable
     public var displayName: String {
         switch self {
         case .dashScope: "阿里云百炼"
-        case .dashScopeNative: "百炼原生接口（短音频识别）"
+        case .dashScopeNative: "百炼原生接口（自定义地址）"
         case .openAI: "OpenAI"
         case .groq: "Groq"
         case .custom: "自定义（OpenAI 兼容）"
@@ -60,7 +61,7 @@ public enum OnlineTranscriptionProvider: String, Codable, CaseIterable, Hashable
     public var suggestedModels: [String] {
         switch self {
         case .dashScope: ["qwen3-asr-flash-filetrans", "fun-asr", "paraformer-v2"]
-        case .dashScopeNative: ["qwen-audio-3.0-asr-flash"]
+        case .dashScopeNative: ["qwen-audio-3.0-asr-flash", "fun-asr"]
         case .openAI: ["gpt-transcribe", "gpt-4o-transcribe", "whisper-1"]
         case .groq: ["whisper-large-v3-turbo", "whisper-large-v3"]
         case .custom: []
@@ -77,7 +78,7 @@ public enum OnlineTranscriptionProvider: String, Codable, CaseIterable, Hashable
         }
     }
 
-    /// 没有默认地址、由用户填的（自定义、百炼原生接口）可以用内网 http://
+    /// 没有默认地址、由用户填的（自定义、百炼原生接口（自定义地址））可以用内网 http://
     public var requiresHTTPS: Bool {
         !defaultBaseURL.isEmpty
     }
