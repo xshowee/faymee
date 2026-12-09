@@ -205,11 +205,12 @@ public final class OnlineEngineCoordinator {
 
         let nextT = ObservedSpec(
             mode: settings.transcriptionMode,
+            profileID: settings.transcription.activeID,
             provider: settings.transcriptionProvider,
             config: settings.activeTranscriptionConfig
         )
         if nextT != specs.observedTranscription {
-            if nextT.mode != specs.observedTranscription.mode || nextT.provider != specs.observedTranscription.provider {
+            if nextT.isDiscreteChange(from: specs.observedTranscription) {
                 discreteChange = true
             }
             specs.observedTranscription = nextT
@@ -218,11 +219,12 @@ public final class OnlineEngineCoordinator {
 
         let nextM = ObservedSpec(
             mode: settings.minutesMode,
+            profileID: settings.minutes.activeID,
             provider: settings.minutesProvider,
             config: settings.activeMinutesConfig
         )
         if nextM != specs.observedMinutes {
-            if nextM.mode != specs.observedMinutes.mode || nextM.provider != specs.observedMinutes.provider {
+            if nextM.isDiscreteChange(from: specs.observedMinutes) {
                 discreteChange = true
             }
             specs.observedMinutes = nextM
@@ -257,11 +259,13 @@ private struct SpecSnapshots {
     init(settings: OnlineModelSettings, transcriptionModel: String?, minutesModel: String?) {
         let transcription = ObservedSpec(
             mode: settings.transcriptionMode,
+            profileID: settings.transcription.activeID,
             provider: settings.transcriptionProvider,
             config: settings.activeTranscriptionConfig
         )
         let minutes = ObservedSpec(
             mode: settings.minutesMode,
+            profileID: settings.minutes.activeID,
             provider: settings.minutesProvider,
             config: settings.activeMinutesConfig
         )
@@ -272,10 +276,17 @@ private struct SpecSnapshots {
     }
 }
 
+/// 设置里看到的样子。选中的在线配置换了（切换、新建、删除）算离散改动、立即生效，但只用来判断，
+/// 不进 `EffectiveSpec`：改名、复制出一套相同的连接不必重建引擎
 private struct ObservedSpec<Provider: Equatable>: Equatable {
     var mode: EngineMode
+    var profileID: UUID
     var provider: Provider
     var config: OnlineEndpointConfig
+
+    func isDiscreteChange(from old: ObservedSpec) -> Bool {
+        mode != old.mode || profileID != old.profileID || provider != old.provider
+    }
 }
 
 /// 实际生效的引擎。本机时带上所选的目录项 id（还没接目录的用途为 nil），换了模型也算变化

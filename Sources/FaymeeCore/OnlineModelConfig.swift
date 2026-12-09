@@ -269,7 +269,8 @@ public struct OnlineEndpointConfig: Hashable, Sendable {
     }
 }
 
-/// 集中管理在线转写与在线纪要的配置持久化、预设切换记忆及钥匙串密钥读写
+/// 在线转写与在线纪要的设置：本机 / 在线开关，以及各自一组在线配置（`OnlineProfileGroup`）。
+/// `transcriptionProvider` / `Model` / `BaseURL` / `APIKey`（纪要同）读写各组当前选中的那套
 @MainActor @Observable
 public final class OnlineModelSettings {
     public var transcriptionMode: EngineMode {
@@ -288,194 +289,82 @@ public final class OnlineModelSettings {
         }
     }
 
-    public var transcriptionProvider: OnlineTranscriptionProvider {
-        didSet {
-            guard transcriptionProvider != oldValue else { return }
-            defaults.set(transcriptionProvider.rawValue, forKey: Keys.transcriptionProvider)
-            onChange?()
-        }
-    }
-
-    public var minutesProvider: OnlineMinutesProvider {
-        didSet {
-            guard minutesProvider != oldValue else { return }
-            defaults.set(minutesProvider.rawValue, forKey: Keys.minutesProvider)
-            onChange?()
-        }
-    }
-
-    public private(set) var lastCredentialError: String?
-
-    public var transcriptionCredentialError: String? {
-        credentialErrors[transcriptionProvider.credentialSlot]
-    }
-
-    public var minutesCredentialError: String? {
-        credentialErrors[minutesProvider.credentialSlot]
-    }
+    /// 会后转写的在线配置
+    public let transcription: OnlineProfileGroup<OnlineTranscriptionProvider>
+    /// 纪要（及转写纠错）的在线配置
+    public let minutes: OnlineProfileGroup<OnlineMinutesProvider>
 
     @ObservationIgnored public var onChange: (() -> Void)?
-
     @ObservationIgnored private let defaults: UserDefaults
-    @ObservationIgnored private let credentials: any CredentialStore
-
-    private var transcriptionBaseURLs: [OnlineTranscriptionProvider: String]
-    private var transcriptionModels: [OnlineTranscriptionProvider: String]
-    private var minutesBaseURLs: [OnlineMinutesProvider: String]
-    private var minutesModels: [OnlineMinutesProvider: String]
-    private var apiKeys: [CredentialSlot: String]
-    private var credentialErrors: [CredentialSlot: String] = [:]
 
     public init(defaults: UserDefaults, credentials: any CredentialStore) {
         self.defaults = defaults
-        self.credentials = credentials
         self.transcriptionMode = defaults.string(forKey: Keys.transcriptionMode)
             .flatMap(EngineMode.init(rawValue:)) ?? .local
         self.minutesMode = defaults.string(forKey: Keys.minutesMode)
             .flatMap(EngineMode.init(rawValue:)) ?? .local
-        self.transcriptionProvider = defaults.string(forKey: Keys.transcriptionProvider)
-            .flatMap(OnlineTranscriptionProvider.init(rawValue:)) ?? .dashScope
-        self.minutesProvider = defaults.string(forKey: Keys.minutesProvider)
-            .flatMap(OnlineMinutesProvider.init(rawValue:)) ?? .deepSeek
-        self.transcriptionBaseURLs = Self.loadPresetMap(defaults: defaults, scope: Keys.transcriptionScope, field: Keys.baseURLField)
-        self.transcriptionModels = Self.loadPresetMap(defaults: defaults, scope: Keys.transcriptionScope, field: Keys.modelField)
-        self.minutesBaseURLs = Self.loadPresetMap(defaults: defaults, scope: Keys.minutesScope, field: Keys.baseURLField)
-        self.minutesModels = Self.loadPresetMap(defaults: defaults, scope: Keys.minutesScope, field: Keys.modelField)
-        var loadedKeys: [CredentialSlot: String] = [:]
-        for slot in CredentialSlot.allCases {
-            loadedKeys[slot] = credentials.string(for: slot)
-        }
-        self.apiKeys = loadedKeys
+        self.transcription = OnlineProfileGroup(scope: "transcription", defaults: defaults, credentials: credentials,
+                                                fallbackProvider: .dashScope)
+        self.minutes = OnlineProfileGroup(scope: "minutes", defaults: defaults, credentials: credentials,
+                                          fallbackProvider: .deepSeek)
+        transcription.onChange = { [weak self] in self?.onChange?() }
+        minutes.onChange = { [weak self] in self?.onChange?() }
+    }
+
+    public var transcriptionProvider: OnlineTranscriptionProvider {
+        get { transcription.provider }
+        set { transcription.provider = newValue }
     }
 
     public var transcriptionBaseURL: String {
-        get { transcriptionBaseURLs[transcriptionProvider] ?? transcriptionProvider.defaultBaseURL }
-        set { setPresetValue(newValue, current: transcriptionBaseURL, provider: transcriptionProvider,
-                             scope: Keys.transcriptionScope, field: Keys.baseURLField, at: \.transcriptionBaseURLs) }
+        get { transcription.baseURL }
+        set { transcription.baseURL = newValue }
     }
 
     public var transcriptionModel: String {
-        get { transcriptionModels[transcriptionProvider] ?? transcriptionProvider.defaultModel }
-        set { setPresetValue(newValue, current: transcriptionModel, provider: transcriptionProvider,
-                             scope: Keys.transcriptionScope, field: Keys.modelField, at: \.transcriptionModels) }
+        get { transcription.model }
+        set { transcription.model = newValue }
     }
 
     public var transcriptionAPIKey: String {
-        get { apiKey(for: transcriptionProvider.credentialSlot) }
-        set { setAPIKey(newValue, for: transcriptionProvider.credentialSlot) }
+        get { transcription.apiKey }
+        set { transcription.apiKey = newValue }
+    }
+
+    public var transcriptionCredentialError: String? { transcription.credentialError }
+
+    public var minutesProvider: OnlineMinutesProvider {
+        get { minutes.provider }
+        set { minutes.provider = newValue }
     }
 
     public var minutesBaseURL: String {
-        get { minutesBaseURLs[minutesProvider] ?? minutesProvider.defaultBaseURL }
-        set { setPresetValue(newValue, current: minutesBaseURL, provider: minutesProvider,
-                             scope: Keys.minutesScope, field: Keys.baseURLField, at: \.minutesBaseURLs) }
+        get { minutes.baseURL }
+        set { minutes.baseURL = newValue }
     }
 
     public var minutesModel: String {
-        get { minutesModels[minutesProvider] ?? minutesProvider.defaultModel }
-        set { setPresetValue(newValue, current: minutesModel, provider: minutesProvider,
-                             scope: Keys.minutesScope, field: Keys.modelField, at: \.minutesModels) }
+        get { minutes.model }
+        set { minutes.model = newValue }
     }
 
     public var minutesAPIKey: String {
-        get { apiKey(for: minutesProvider.credentialSlot) }
-        set { setAPIKey(newValue, for: minutesProvider.credentialSlot) }
+        get { minutes.apiKey }
+        set { minutes.apiKey = newValue }
     }
 
-    public func transcriptionConfig(for provider: OnlineTranscriptionProvider) -> OnlineEndpointConfig {
-        OnlineEndpointConfig(
-            baseURL: transcriptionBaseURLs[provider] ?? provider.defaultBaseURL,
-            model: transcriptionModels[provider] ?? provider.defaultModel,
-            apiKey: apiKey(for: provider.credentialSlot),
-            requiresHTTPS: provider.requiresHTTPS,
-            requiresAPIKey: provider.requiresAPIKey,
-            providerID: provider.providerID
-        )
-    }
+    public var minutesCredentialError: String? { minutes.credentialError }
 
-    public func minutesConfig(for provider: OnlineMinutesProvider) -> OnlineEndpointConfig {
-        OnlineEndpointConfig(
-            baseURL: minutesBaseURLs[provider] ?? provider.defaultBaseURL,
-            model: minutesModels[provider] ?? provider.defaultModel,
-            apiKey: apiKey(for: provider.credentialSlot),
-            requiresHTTPS: provider.requiresHTTPS,
-            requiresAPIKey: provider.requiresAPIKey,
-            providerID: provider.providerID
-        )
-    }
+    public var activeTranscriptionConfig: OnlineEndpointConfig { transcription.config }
 
-    public var activeTranscriptionConfig: OnlineEndpointConfig {
-        transcriptionConfig(for: transcriptionProvider)
-    }
-
-    public var activeMinutesConfig: OnlineEndpointConfig {
-        minutesConfig(for: minutesProvider)
-    }
+    public var activeMinutesConfig: OnlineEndpointConfig { minutes.config }
 
     public var isTranscriptionReady: Bool {
         transcriptionMode == .local || activeTranscriptionConfig.isReady
     }
 
-    private func apiKey(for slot: CredentialSlot) -> String {
-        apiKeys[slot] ?? ""
-    }
-
-    private func setAPIKey(_ newValue: String, for slot: CredentialSlot) {
-        guard (apiKeys[slot] ?? "") != newValue else { return }
-        do {
-            try credentials.setString(newValue, for: slot)
-            apiKeys[slot] = newValue
-            credentialErrors[slot] = nil
-            lastCredentialError = nil
-            onChange?()
-        } catch {
-            let message = error.localizedDescription
-            credentialErrors[slot] = message
-            lastCredentialError = message
-        }
-    }
-
-    private func setPresetValue<Provider: RawRepresentable & Hashable>(
-        _ newValue: String,
-        current: String,
-        provider: Provider,
-        scope: String,
-        field: String,
-        at keyPath: ReferenceWritableKeyPath<OnlineModelSettings, [Provider: String]>
-    ) where Provider.RawValue == String {
-        guard newValue != current else { return }
-        self[keyPath: keyPath][provider] = newValue
-        defaults.set(newValue, forKey: Keys.preset(scope: scope, provider: provider.rawValue, field: field))
-        onChange?()
-    }
-
-    private static func loadPresetMap<Provider: RawRepresentable & CaseIterable & Hashable>(
-        defaults: UserDefaults,
-        scope: String,
-        field: String
-    ) -> [Provider: String] where Provider.RawValue == String {
-        var result: [Provider: String] = [:]
-        for provider in Provider.allCases {
-            let key = Keys.preset(scope: scope, provider: provider.rawValue, field: field)
-            if let value = defaults.string(forKey: key) {
-                result[provider] = value
-            }
-        }
-        return result
-    }
-
     private enum Keys {
         static let transcriptionMode = "online.transcription.mode"
         static let minutesMode = "online.minutes.mode"
-        static let transcriptionProvider = "online.transcription.provider"
-        static let minutesProvider = "online.minutes.provider"
-        static let transcriptionScope = "transcription"
-        static let minutesScope = "minutes"
-        static let baseURLField = "baseURL"
-        static let modelField = "model"
-
-        static func preset(scope: String, provider: String, field: String) -> String {
-            "online.\(scope).preset.\(provider).\(field)"
-        }
     }
 }

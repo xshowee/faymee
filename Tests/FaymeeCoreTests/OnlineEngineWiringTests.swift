@@ -231,7 +231,7 @@ private struct ABCTransport: ModelTransport {
         #expect(t2.diarization?.engine == "fake/diarizer")
     }
 
-    @Test func 协调器切到在线纪要卸载空闲本机模型_共用百炼密钥后电池下自动生成() async throws {
+    @Test func 协调器切到在线纪要卸载空闲本机模型_填好密钥后电池下自动生成() async throws {
         let f = WiringFixture()
         f.minutes.isOnPower = false
         f.addMeeting("m1")
@@ -257,7 +257,7 @@ private struct ABCTransport: ModelTransport {
         f.minutes.enqueue("m2")
         #expect(f.minutes.waitReason(for: "m2") == .onlineConfig)
 
-        // 从转写侧填入阿里云百炼密钥：纪要侧因共享槽位即时就绪，电池下直接自动开始生成
+        // 填入纪要这套在线配置的密钥：即时就绪，电池下直接自动开始生成
         try f.transport.enqueue(json: [
             "choices": [[
                 "message": [
@@ -265,8 +265,7 @@ private struct ABCTransport: ModelTransport {
                 ]
             ]]
         ])
-        f.settings.transcriptionProvider = .dashScope
-        f.settings.transcriptionAPIKey = "sk-dash-shared"
+        f.settings.minutesAPIKey = "sk-dash"
         try await f.drain()
 
         let m2 = try #require(try f.store.loadMinutes("m2"))
@@ -395,6 +394,33 @@ private struct ABCTransport: ModelTransport {
         try await f.drain()
         let reloaded = try #require(try f.store.loadTranscript("m1"))
         #expect(reloaded.engine == "openai/gpt-transcribe")
+    }
+
+    @Test func 切换在线配置不等防抖立即生效_并清掉连接测试结果() async throws {
+        let f = WiringFixture(syncDebounce: .seconds(60))
+        f.settings.transcriptionMode = .online
+        f.settings.transcriptionProvider = .openAI
+        f.settings.transcriptionAPIKey = "sk-a"
+        f.coordinator.flushSync()
+        let first = f.settings.transcription.activeID
+
+        // 第二套：Groq；连接测试成功后切回第一套，结果清掉
+        f.settings.transcription.add(provider: .groq)
+        f.settings.transcriptionAPIKey = "sk-g"
+        f.coordinator.flushSync()
+        try f.transport.enqueue(json: ["text": "测试"])
+        await f.coordinator.testTranscriptionConnection().value
+        #expect(f.coordinator.transcriptionTestState == .succeeded)
+
+        f.settings.transcription.select(first)
+        #expect(f.coordinator.transcriptionTestState == .idle)
+
+        // 防抖 60 秒也不用等：切换后马上用第一套转写
+        f.addMeeting("m1", transcribed: false)
+        try f.transport.enqueue(json: ["text": "切换后转写。"])
+        f.transcription.enqueue("m1")
+        try await f.drain()
+        #expect(try f.store.loadTranscript("m1")?.engine == "openai/gpt-transcribe")
     }
 
     // MARK: - 纪要模型从目录选择

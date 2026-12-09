@@ -80,6 +80,7 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
+                    OnlineProfileBar(group: online.transcription)
                     OnlineEndpointFields(
                         provider: $online.transcriptionProvider,
                         modelName: $online.transcriptionModel,
@@ -135,6 +136,7 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
+                    OnlineProfileBar(group: online.minutes)
                     OnlineEndpointFields(
                         provider: $online.minutesProvider,
                         modelName: $online.minutesModel,
@@ -231,6 +233,57 @@ extension OnlineMinutesProvider: OnlineProviderOption {
     var needsBaseURL: Bool { defaultBaseURL.isEmpty }
 }
 
+/// 一组在线配置的选择与管理：选中哪套、新建（选服务商）、复制、删除、改名。
+/// 下面的 `OnlineEndpointFields` 改的就是选中的这套
+private struct OnlineProfileBar<Provider: OnlineProviderKind>: View {
+    @Bindable var group: OnlineProfileGroup<Provider>
+    @State private var confirmingDelete = false
+
+    var body: some View {
+        LabeledContent("配置") {
+            HStack(spacing: 6) {
+                Picker("", selection: Binding(get: { group.activeID }, set: { group.select($0) })) {
+                    ForEach(group.profiles) { profile in
+                        Text(profile.name.isEmpty ? "未命名" : profile.name).tag(profile.id)
+                    }
+                }
+                .labelsHidden()
+                .frame(maxWidth: .infinity)
+
+                Menu {
+                    Menu("新建配置") {
+                        ForEach(Array(Provider.allCases), id: \.self) { provider in
+                            Button(provider.displayName) { group.add(provider: provider) }
+                        }
+                    }
+                    Button("复制当前配置") { group.duplicateActive() }
+                    Divider()
+                    Button("删除当前配置…", role: .destructive) { confirmingDelete = true }
+                        .disabled(!group.canDelete)
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("新建、复制或删除在线配置")
+            }
+            .frame(width: 280)
+        }
+        .confirmationDialog("删除配置「\(group.name)」？", isPresented: $confirmingDelete) {
+            Button("删除", role: .destructive) { group.deleteActive() }
+        } message: {
+            Text("这套配置的 API Key 也会从钥匙串里删掉")
+        }
+
+        LabeledContent("名称") {
+            TextField("", text: $group.name, prompt: Text("给这套配置起个名字"))
+                .labelsHidden()
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 280)
+        }
+    }
+}
+
 /// 在线服务商端点配置表单：转写与纪要共用同一套预设、模型、接口地址、钥匙串密钥与连接测试交互
 private struct OnlineEndpointFields<Provider: OnlineProviderOption>: View {
     private enum Field: Hashable { case model, baseURL, apiKey }
@@ -247,12 +300,34 @@ private struct OnlineEndpointFields<Provider: OnlineProviderOption>: View {
     var onTestConnection: () -> Void
 
     @FocusState private var focusedField: Field?
+    /// 已填 Key 时改服务商先确认：换服务商会清掉这套配置的 Key
+    @State private var pendingProvider: Provider?
 
     var body: some View {
-        Picker("服务商", selection: $provider) {
+        Picker("服务商", selection: Binding(get: { provider }, set: { newValue in
+            // 填过 Key、或地址模型不是默认值时先确认：换服务商会把它们都换掉
+            let edited = !apiKey.isEmpty || baseURL != provider.defaultBaseURL || modelName != provider.defaultModel
+            if newValue != provider, edited {
+                pendingProvider = newValue
+            } else {
+                provider = newValue
+            }
+        })) {
             ForEach(Array(Provider.allCases), id: \.self) { item in
                 Text(item.displayName).tag(item)
             }
+        }
+        .confirmationDialog(
+            "这套配置改用「\(pendingProvider?.displayName ?? "")」？",
+            isPresented: Binding(get: { pendingProvider != nil }, set: { if !$0 { pendingProvider = nil } })
+        ) {
+            Button("改服务商", role: .destructive) {
+                if let pendingProvider { provider = pendingProvider }
+                pendingProvider = nil
+                onFlushSync()
+            }
+        } message: {
+            Text("接口地址和模型会换成新服务商的默认值，这套配置的 API Key 会清空。想保留现有连接，可以取消后用「复制当前配置」另建一套再改")
         }
 
         LabeledContent("模型") {

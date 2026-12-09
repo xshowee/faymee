@@ -15,10 +15,36 @@ public enum CredentialSlot: String, CaseIterable, Hashable, Sendable {
     case customMinutes = "custom-minutes"
 }
 
-/// 在线凭据存储抽象。正式环境接 macOS Keychain，测试注入内存实现
+/// 在线凭据存储抽象，按钥匙串账号读写。正式环境接 macOS Keychain，测试注入内存实现。
+/// 在线配置的 Key 存在 `profile-<id>` 账号；`CredentialSlot` 是改用在线配置之前按服务商存的旧账号
 public protocol CredentialStore: Sendable {
-    func string(for slot: CredentialSlot) -> String
-    func setString(_ value: String, for slot: CredentialSlot) throws
+    func string(forAccount account: String) -> String
+    func setString(_ value: String, forAccount account: String) throws
+    /// 同 `string(forAccount:)`，但分得清「没有这一项」和「读失败了」（钥匙串锁着、拒绝访问）。
+    /// 迁移旧 Key 时用：读失败不能当成没有 Key
+    func lookup(account: String) -> CredentialLookup
+}
+
+/// 读一项凭据的结果
+public enum CredentialLookup: Equatable, Sendable {
+    case found(String)
+    case notFound
+    case failed(String)
+}
+
+extension CredentialStore {
+    public func lookup(account: String) -> CredentialLookup {
+        let value = string(forAccount: account)
+        return value.isEmpty ? .notFound : .found(value)
+    }
+
+    public func string(for slot: CredentialSlot) -> String {
+        string(forAccount: slot.rawValue)
+    }
+
+    public func setString(_ value: String, for slot: CredentialSlot) throws {
+        try setString(value, forAccount: slot.rawValue)
+    }
 }
 
 public enum CredentialStoreError: LocalizedError, Equatable, Sendable {
@@ -44,24 +70,35 @@ public final class KeychainCredentialStore: CredentialStore, @unchecked Sendable
         self.service = service
     }
 
-    public func string(for slot: CredentialSlot) -> String {
+    public func string(forAccount account: String) -> String {
+        if case let .found(value) = lookup(account: account) { return value }
+        return ""
+    }
+
+    public func lookup(account: String) -> CredentialLookup {
         lock.withLock {
-            var query = baseQuery(for: slot)
+            var query = baseQuery(for: account)
             query[kSecReturnData] = true
             query[kSecMatchLimit] = kSecMatchLimitOne
             var result: AnyObject?
             let status = SecItemCopyMatching(query as CFDictionary, &result)
-            guard status == errSecSuccess,
-                  let data = result as? Data,
-                  let value = String(data: data, encoding: .utf8)
-            else { return "" }
-            return value
+            switch status {
+            case errSecSuccess:
+                guard let data = result as? Data, let value = String(data: data, encoding: .utf8) else {
+                    return .failed("钥匙串里的内容无法读取")
+                }
+                return value.isEmpty ? .notFound : .found(value)
+            case errSecItemNotFound:
+                return .notFound
+            default:
+                return .failed(CredentialStoreError.keychainStatus(status).localizedDescription)
+            }
         }
     }
 
-    public func setString(_ value: String, for slot: CredentialSlot) throws {
+    public func setString(_ value: String, forAccount account: String) throws {
         try lock.withLock {
-            let query = baseQuery(for: slot)
+            let query = baseQuery(for: account)
             if value.isEmpty {
                 let status = SecItemDelete(query as CFDictionary)
                 if status != errSecSuccess && status != errSecItemNotFound {
@@ -84,11 +121,11 @@ public final class KeychainCredentialStore: CredentialStore, @unchecked Sendable
         }
     }
 
-    private func baseQuery(for slot: CredentialSlot) -> [CFString: Any] {
+    private func baseQuery(for account: String) -> [CFString: Any] {
         [
             kSecClass: kSecClassGenericPassword,
             kSecAttrService: service,
-            kSecAttrAccount: slot.rawValue,
+            kSecAttrAccount: account,
         ]
     }
 }
@@ -96,23 +133,28 @@ public final class KeychainCredentialStore: CredentialStore, @unchecked Sendable
 /// 内存凭据存储，供单元测试隔离 Keychain
 public final class InMemoryCredentialStore: CredentialStore, @unchecked Sendable {
     private let lock = NSLock()
-    private var storage: [CredentialSlot: String]
+    private var storage: [String: String]
 
     public init(_ initial: [CredentialSlot: String] = [:]) {
-        self.storage = initial
+        self.storage = Dictionary(uniqueKeysWithValues: initial.map { ($0.key.rawValue, $0.value) })
     }
 
-    public func string(for slot: CredentialSlot) -> String {
-        lock.withLock { storage[slot] ?? "" }
+    public func string(forAccount account: String) -> String {
+        lock.withLock { storage[account] ?? "" }
     }
 
-    public func setString(_ value: String, for slot: CredentialSlot) throws {
+    public func setString(_ value: String, forAccount account: String) throws {
         lock.withLock {
             if value.isEmpty {
-                storage.removeValue(forKey: slot)
+                storage.removeValue(forKey: account)
             } else {
-                storage[slot] = value
+                storage[account] = value
             }
         }
+    }
+
+    /// 存着 Key 的账号（测试用）
+    public var accounts: Set<String> {
+        lock.withLock { Set(storage.keys) }
     }
 }

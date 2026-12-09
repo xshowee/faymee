@@ -244,80 +244,29 @@ import Testing
         }
     }
 
-    @Test func 各服务商预设来回切换互不覆盖地址与模型() {
+    @Test func 转写与纪要的在线配置各存各的Key_同一服务商也不共用() {
         withIsolatedDefaults { defaults, credentials in
             let settings = OnlineModelSettings(defaults: defaults, credentials: credentials)
 
             settings.transcriptionProvider = .dashScope
-            settings.transcriptionBaseURL = "https://dashscope-intl.aliyuncs.com/api/v1"
-            settings.transcriptionModel = "fun-asr"
-
-            settings.transcriptionProvider = .openAI
-            #expect(settings.transcriptionBaseURL == OnlineTranscriptionProvider.openAI.defaultBaseURL)
-            #expect(settings.transcriptionModel == OnlineTranscriptionProvider.openAI.defaultModel)
-            settings.transcriptionBaseURL = "https://proxy.example.com/v1"
-            settings.transcriptionModel = "gpt-4o-transcribe"
-
-            settings.transcriptionProvider = .custom
-            settings.transcriptionBaseURL = "http://192.168.1.10:8000/v1"
-            settings.transcriptionModel = "large-v3"
-
-            // 切回百炼和 OpenAI，各自填写保留且可重新加载
-            settings.transcriptionProvider = .dashScope
-            #expect(settings.transcriptionBaseURL == "https://dashscope-intl.aliyuncs.com/api/v1")
-            #expect(settings.transcriptionModel == "fun-asr")
-
-            settings.transcriptionProvider = .openAI
-            #expect(settings.transcriptionBaseURL == "https://proxy.example.com/v1")
-            #expect(settings.transcriptionModel == "gpt-4o-transcribe")
-
-            // 纪要侧预设同理独立记住且可清空
-            settings.minutesProvider = .deepSeek
-            settings.minutesModel = "deepseek-reasoner"
-            settings.minutesProvider = .gemini
-            settings.minutesModel = ""
-            #expect(settings.minutesModel == "")
-            settings.minutesProvider = .deepSeek
-            #expect(settings.minutesModel == "deepseek-reasoner")
-
-            let reloaded = OnlineModelSettings(defaults: defaults, credentials: credentials)
-            reloaded.minutesProvider = .gemini
-            #expect(reloaded.minutesModel == "")
-            reloaded.transcriptionProvider = .custom
-            #expect(reloaded.transcriptionBaseURL == "http://192.168.1.10:8000/v1")
-            #expect(reloaded.transcriptionModel == "large-v3")
-        }
-    }
-
-    @Test func 阿里云百炼与OpenAI密钥跨侧共用_自定义密钥各自独立且可为空() {
-        withIsolatedDefaults { defaults, credentials in
-            let settings = OnlineModelSettings(defaults: defaults, credentials: credentials)
-
-            // 百炼在转写侧写入，纪要侧自动共用
-            settings.transcriptionProvider = .dashScope
-            settings.transcriptionAPIKey = "sk-dash-shared"
+            settings.transcriptionAPIKey = "sk-dash-transcription"
             settings.minutesProvider = .dashScope
-            #expect(settings.minutesAPIKey == "sk-dash-shared")
-            #expect(settings.activeMinutesConfig.isReady)
+            #expect(settings.minutesAPIKey == "")
+            #expect(!settings.activeMinutesConfig.isReady)
+            settings.minutesAPIKey = "sk-dash-minutes"
+            #expect(settings.transcriptionAPIKey == "sk-dash-transcription")
 
-            // 在纪要侧修改 OpenAI 密钥，转写侧同步生效
-            settings.minutesProvider = .openAI
-            settings.minutesAPIKey = "sk-openai-shared"
-            settings.transcriptionProvider = .openAI
-            #expect(settings.transcriptionAPIKey == "sk-openai-shared")
-
-            // 自定义转写与自定义纪要各自独立，且允许留空就绪
-            settings.transcriptionProvider = .custom
-            settings.transcriptionBaseURL = "http://localhost:8000/v1"
-            settings.transcriptionModel = "whisper-local"
-            settings.transcriptionAPIKey = "transcribe-only-key"
-
+            // 自定义可留空就绪
             settings.minutesProvider = .custom
             settings.minutesBaseURL = "http://localhost:11434/v1"
             settings.minutesModel = "qwen2.5:14b"
-            #expect(settings.minutesAPIKey == "")
             #expect(settings.activeMinutesConfig.isReady)
-            #expect(settings.activeTranscriptionConfig.apiKey == "transcribe-only-key")
+
+            let reloaded = OnlineModelSettings(defaults: defaults, credentials: credentials)
+            #expect(reloaded.transcriptionAPIKey == "sk-dash-transcription")
+            #expect(reloaded.minutesProvider == .custom)
+            #expect(reloaded.minutesBaseURL == "http://localhost:11434/v1")
+            #expect(reloaded.minutesAPIKey == "")
         }
     }
 
@@ -343,126 +292,123 @@ import Testing
             settings.minutesModel = "claude-haiku-4-5"
             settings.minutesAPIKey = "sk-ant-123"
             #expect(changeCount == 10)
+
+            settings.transcription.add(provider: .groq)
+            settings.transcription.select(settings.transcription.profiles[0].id)
+            #expect(changeCount == 12)
         }
     }
 
-    @Test func APIKey在初始化时载入内存缓存_后续读取不再同步查询钥匙串() {
+    @Test func Key在初始化时载入_之后读取不再查钥匙串_相同值不重复写() {
         let suiteName = "com.faymee.tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        let spy = SpyCredentialStore([.dashScope: "sk-dash-init", .openAI: "sk-oa-init"])
+        let spy = SpyCredentialStore([CredentialSlot.dashScope.rawValue: "sk-dash-init"])
         let settings = OnlineModelSettings(defaults: defaults, credentials: spy)
         let readsAfterInit = spy.totalReads
-        #expect(readsAfterInit == CredentialSlot.allCases.count)
 
         for _ in 0..<5 {
             _ = settings.transcriptionAPIKey
             _ = settings.minutesAPIKey
             _ = settings.activeTranscriptionConfig
             _ = settings.activeMinutesConfig
-            _ = settings.transcriptionConfig(for: .openAI)
-            _ = settings.minutesConfig(for: .dashScope)
         }
         #expect(spy.totalReads == readsAfterInit)
         #expect(settings.transcriptionAPIKey == "sk-dash-init")
 
-        settings.transcriptionProvider = .openAI
-        #expect(settings.transcriptionAPIKey == "sk-oa-init")
-        settings.transcriptionAPIKey = "sk-oa-updated"
-        settings.transcriptionAPIKey = "sk-oa-updated"
-        #expect(spy.writeCounts[.openAI] == 1)
+        let writesBefore = spy.totalWrites
+        settings.transcriptionAPIKey = "sk-dash-updated"
+        settings.transcriptionAPIKey = "sk-dash-updated"
+        #expect(spy.totalWrites == writesBefore + 1)
         #expect(spy.totalReads == readsAfterInit)
-        #expect(settings.transcriptionAPIKey == "sk-oa-updated")
-        settings.minutesProvider = .openAI
-        #expect(settings.minutesAPIKey == "sk-oa-updated")
+
+        // 重新启动：只读配置自己的账号，不再读旧槽位
+        let reloadSpyReads = spy.totalReads
+        let reloaded = OnlineModelSettings(defaults: defaults, credentials: spy)
+        #expect(reloaded.transcriptionAPIKey == "sk-dash-updated")
+        let reads = spy.readAccounts.suffix(spy.totalReads - reloadSpyReads)
+        #expect(reads.allSatisfy { $0.hasPrefix("profile-") })
     }
 
-    @Test func 钥匙串保存错误按槽位隔离_转写与纪要互不干扰() {
+    @Test func 钥匙串写入失败的错误按配置隔离() {
         let suiteName = "com.faymee.tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        let spy = SpyCredentialStore(failingSlots: [.dashScope, .anthropic])
+        let spy = SpyCredentialStore()
         let settings = OnlineModelSettings(defaults: defaults, credentials: spy)
-        settings.transcriptionProvider = .dashScope
-        settings.minutesProvider = .openAI
 
-        // 转写侧（dashScope）保存失败：只暴露转写错误，纪要侧（openAI）保持无错误
+        spy.failsWrites = true
         settings.transcriptionAPIKey = "sk-bad"
         #expect(settings.transcriptionCredentialError != nil)
-        #expect(settings.minutesCredentialError == nil)
         #expect(settings.transcriptionAPIKey == "")
-
-        // 纪要侧（openAI）正常保存成功：不清除转写侧（dashScope）的错误
-        settings.minutesAPIKey = "sk-oa-good"
         #expect(settings.minutesCredentialError == nil)
-        #expect(settings.transcriptionCredentialError != nil)
 
-        // 纪要切到 anthropic 并写入失败：两侧各自保留独立错误
-        settings.minutesProvider = .anthropic
-        settings.minutesAPIKey = "sk-ant-bad"
-        #expect(settings.minutesCredentialError != nil)
-        #expect(settings.transcriptionCredentialError != nil)
-
-        // 切换服务商时只显示当前槽位对应的错误
-        settings.transcriptionProvider = .openAI
+        // 换到另一套配置：只显示那套的错误
+        let failed = settings.transcription.activeID
+        spy.failsWrites = false
+        settings.transcription.add(provider: .openAI)
         #expect(settings.transcriptionCredentialError == nil)
-        settings.transcriptionProvider = .dashScope
+        settings.transcription.select(failed)
         #expect(settings.transcriptionCredentialError != nil)
 
-        // 修复 dashScope 槽位后只清除 dashScope 错误，anthropic 错误仍保留
-        spy.setFailing(false, for: .dashScope)
-        settings.transcriptionAPIKey = "sk-dash-recovered"
+        settings.transcriptionAPIKey = "sk-recovered"
         #expect(settings.transcriptionCredentialError == nil)
-        #expect(settings.minutesCredentialError != nil)
-        #expect(settings.transcriptionAPIKey == "sk-dash-recovered")
+        #expect(settings.transcriptionAPIKey == "sk-recovered")
     }
 }
 
-private final class SpyCredentialStore: CredentialStore, @unchecked Sendable {
+/// 记录读写次数、可让写入失败的凭据存储
+final class SpyCredentialStore: CredentialStore, @unchecked Sendable {
     private let lock = NSLock()
-    private var storage: [CredentialSlot: String]
-    private var failingSlots: Set<CredentialSlot>
-    private(set) var readCounts: [CredentialSlot: Int] = [:]
-    private(set) var writeCounts: [CredentialSlot: Int] = [:]
+    private var storage: [String: String]
+    private var reads: [String] = []
+    private var writes: [String] = []
+    private var failing = false
+    private var failingReads = false
 
-    init(_ initial: [CredentialSlot: String] = [:], failingSlots: Set<CredentialSlot> = []) {
+    init(_ initial: [String: String] = [:]) {
         self.storage = initial
-        self.failingSlots = failingSlots
     }
 
-    var totalReads: Int {
-        lock.withLock { readCounts.values.reduce(0, +) }
+    var totalReads: Int { lock.withLock { reads.count } }
+    var readAccounts: [String] { lock.withLock { reads } }
+    var totalWrites: Int { lock.withLock { writes.count } }
+    var failsWrites: Bool {
+        get { lock.withLock { failing } }
+        set { lock.withLock { failing = newValue } }
+    }
+    /// 读钥匙串失败（锁着、拒绝访问）：lookup 报 failed，string 给空
+    var failsReads: Bool {
+        get { lock.withLock { failingReads } }
+        set { lock.withLock { failingReads = newValue } }
     }
 
-    func setFailing(_ failing: Bool, for slot: CredentialSlot) {
+    func lookup(account: String) -> CredentialLookup {
+        if failsReads {
+            lock.withLock { reads.append(account) }
+            return .failed("locked")
+        }
+        let value = string(forAccount: account)
+        return value.isEmpty ? .notFound : .found(value)
+    }
+
+    func string(forAccount account: String) -> String {
         lock.withLock {
-            if failing {
-                failingSlots.insert(slot)
-            } else {
-                failingSlots.remove(slot)
-            }
+            reads.append(account)
+            return failingReads ? "" : storage[account] ?? ""
         }
     }
 
-    func string(for slot: CredentialSlot) -> String {
-        lock.withLock {
-            readCounts[slot, default: 0] += 1
-            return storage[slot] ?? ""
-        }
-    }
-
-    func setString(_ value: String, for slot: CredentialSlot) throws {
+    func setString(_ value: String, forAccount account: String) throws {
         try lock.withLock {
-            writeCounts[slot, default: 0] += 1
-            if failingSlots.contains(slot) {
-                throw CredentialStoreError.keychainStatus(-25299)
-            }
+            writes.append(account)
+            if failing { throw CredentialStoreError.keychainStatus(-25299) }
             if value.isEmpty {
-                storage.removeValue(forKey: slot)
+                storage.removeValue(forKey: account)
             } else {
-                storage[slot] = value
+                storage[account] = value
             }
         }
     }
