@@ -155,7 +155,7 @@ private final class FakeReference: Transcriber, @unchecked Sendable {
     @Test func 切段_每段不超过上限且短尾巴并进上一段() {
         let rate = 16_000
         let samples = [Float](repeating: 0.1, count: 482 * rate)
-        let pieces = ChatAudioTranscriber.chunks(sampleCount: samples.count, samples: samples)
+        let pieces = ChunkedAudioUpload.chunks(sampleCount: samples.count, samples: samples)
         // 能量处处相同 → 每次切在窗口最早处（180 秒附近）：180 + 180 + 122
         #expect(pieces.count == 3)
         #expect(pieces.allSatisfy { $0.count <= 245 * rate })
@@ -165,7 +165,7 @@ private final class FakeReference: Transcriber, @unchecked Sendable {
         // 243 秒、最安静处在 239.8 秒：切下来的尾巴约 3 秒，并回去成一整段
         var tail = [Float](repeating: 0.1, count: 243 * rate)
         for i in (239 * rate + rate * 8 / 10)..<(239 * rate + rate * 9 / 10) { tail[i] = 0 }
-        let merged = ChatAudioTranscriber.chunks(sampleCount: tail.count, samples: tail)
+        let merged = ChunkedAudioUpload.chunks(sampleCount: tail.count, samples: tail)
         #expect(merged == [0..<tail.count])
     }
 
