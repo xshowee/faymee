@@ -4,6 +4,8 @@ import Security
 /// 在线服务商的 API Key 存储槽位。同平台跨能力（如阿里云百炼、OpenAI）共用槽位，自定义槽位按能力隔离
 public enum CredentialSlot: String, CaseIterable, Hashable, Sendable {
     case dashScope = "dashscope"
+    /// 百炼原生接口（短音频识别）多是公司网关，Key 与官方百炼不同，单独存
+    case dashScopeNative = "dashscope-native"
     case openAI = "openai"
     case groq = "groq"
     case deepSeek = "deepseek"

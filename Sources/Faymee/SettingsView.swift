@@ -219,15 +219,16 @@ private protocol OnlineProviderOption: Hashable, CaseIterable {
     var defaultModel: String { get }
     var suggestedModels: [String] { get }
     var requiresAPIKey: Bool { get }
-    var isCustom: Bool { get }
+    /// 没有默认接口地址、要用户自己填（自定义，及百炼原生接口这类网关）
+    var needsBaseURL: Bool { get }
 }
 
 extension OnlineTranscriptionProvider: OnlineProviderOption {
-    var isCustom: Bool { self == .custom }
+    var needsBaseURL: Bool { defaultBaseURL.isEmpty }
 }
 
 extension OnlineMinutesProvider: OnlineProviderOption {
-    var isCustom: Bool { self == .custom }
+    var needsBaseURL: Bool { defaultBaseURL.isEmpty }
 }
 
 /// 在线服务商端点配置表单：转写与纪要共用同一套预设、模型、接口地址、钥匙串密钥与连接测试交互
@@ -293,7 +294,7 @@ private struct OnlineEndpointFields<Provider: OnlineProviderOption>: View {
         LabeledContent("接口地址") {
             HStack(spacing: 6) {
                 TextField("", text: $baseURL,
-                          prompt: Text(provider.isCustom
+                          prompt: Text(provider.needsBaseURL
                                        ? "https://example.com/v1 或 http://192.168.1.10:8000/v1"
                                        : provider.defaultBaseURL))
                     .labelsHidden()
@@ -303,7 +304,7 @@ private struct OnlineEndpointFields<Provider: OnlineProviderOption>: View {
                     .onSubmit(onFlushSync)
                     .frame(maxWidth: .infinity)
 
-                if !provider.isCustom, baseURL != provider.defaultBaseURL {
+                if !provider.needsBaseURL, baseURL != provider.defaultBaseURL {
                     Button("恢复默认") {
                         baseURL = provider.defaultBaseURL
                         onFlushSync()
@@ -316,7 +317,7 @@ private struct OnlineEndpointFields<Provider: OnlineProviderOption>: View {
         }
 
         if let urlError = config.urlValidationError,
-           !(provider.isCustom && config.trimmedBaseURL.isEmpty) {
+           !(provider.needsBaseURL && config.trimmedBaseURL.isEmpty) {
             Label(urlError, systemImage: "exclamationmark.triangle")
                 .font(.caption)
                 .foregroundStyle(.orange)

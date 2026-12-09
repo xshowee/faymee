@@ -10,6 +10,9 @@ public enum EngineMode: String, Codable, CaseIterable, Hashable, Sendable {
 /// 在线会后转写服务商预设
 public enum OnlineTranscriptionProvider: String, Codable, CaseIterable, Hashable, Sendable {
     case dashScope
+    /// 百炼原生多模态生成接口上的短音频识别（如 qwen-audio-3.0-asr-flash），回逐词时间。
+    /// 目前只在兼容这套协议的网关上实测过，官方百炼的请求、返回格式与之不同，所以没有默认地址
+    case dashScopeNative
     case openAI
     case groq
     case custom
@@ -17,6 +20,7 @@ public enum OnlineTranscriptionProvider: String, Codable, CaseIterable, Hashable
     public var displayName: String {
         switch self {
         case .dashScope: "阿里云百炼"
+        case .dashScopeNative: "百炼原生接口（短音频识别）"
         case .openAI: "OpenAI"
         case .groq: "Groq"
         case .custom: "自定义（OpenAI 兼容）"
@@ -26,6 +30,7 @@ public enum OnlineTranscriptionProvider: String, Codable, CaseIterable, Hashable
     public var providerID: String {
         switch self {
         case .dashScope: "dashscope"
+        case .dashScopeNative: "dashscope-native"
         case .openAI: "openai"
         case .groq: "groq"
         case .custom: "openai-compatible"
@@ -35,6 +40,7 @@ public enum OnlineTranscriptionProvider: String, Codable, CaseIterable, Hashable
     public var defaultBaseURL: String {
         switch self {
         case .dashScope: "https://dashscope.aliyuncs.com/api/v1"
+        case .dashScopeNative: ""
         case .openAI: "https://api.openai.com/v1"
         case .groq: "https://api.groq.com/openai/v1"
         case .custom: ""
@@ -44,6 +50,7 @@ public enum OnlineTranscriptionProvider: String, Codable, CaseIterable, Hashable
     public var defaultModel: String {
         switch self {
         case .dashScope: "qwen3-asr-flash-filetrans"
+        case .dashScopeNative: "qwen-audio-3.0-asr-flash"
         case .openAI: "gpt-transcribe"
         case .groq: "whisper-large-v3-turbo"
         case .custom: ""
@@ -53,6 +60,7 @@ public enum OnlineTranscriptionProvider: String, Codable, CaseIterable, Hashable
     public var suggestedModels: [String] {
         switch self {
         case .dashScope: ["qwen3-asr-flash-filetrans", "fun-asr", "paraformer-v2"]
+        case .dashScopeNative: ["qwen-audio-3.0-asr-flash"]
         case .openAI: ["gpt-transcribe", "gpt-4o-transcribe", "whisper-1"]
         case .groq: ["whisper-large-v3-turbo", "whisper-large-v3"]
         case .custom: []
@@ -62,14 +70,16 @@ public enum OnlineTranscriptionProvider: String, Codable, CaseIterable, Hashable
     public var credentialSlot: CredentialSlot {
         switch self {
         case .dashScope: .dashScope
+        case .dashScopeNative: .dashScopeNative
         case .openAI: .openAI
         case .groq: .groq
         case .custom: .customTranscription
         }
     }
 
+    /// 没有默认地址、由用户填的（自定义、百炼原生接口）可以用内网 http://
     public var requiresHTTPS: Bool {
-        self != .custom
+        !defaultBaseURL.isEmpty
     }
 
     public var requiresAPIKey: Bool {

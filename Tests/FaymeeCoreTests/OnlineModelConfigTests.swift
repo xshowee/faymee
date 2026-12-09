@@ -33,6 +33,16 @@ import Testing
         #expect(OnlineTranscriptionProvider.dashScope.requiresHTTPS)
         #expect(OnlineTranscriptionProvider.dashScope.requiresAPIKey)
 
+        // 百炼原生接口：没有默认地址（只在兼容网关上实测过），Key 单独存，不和官方百炼互相覆盖
+        let native = OnlineTranscriptionProvider.dashScopeNative
+        #expect(native.providerID == "dashscope-native")
+        #expect(native.defaultBaseURL == "")
+        #expect(native.defaultModel == "qwen-audio-3.0-asr-flash")
+        #expect(native.credentialSlot == .dashScopeNative)
+        #expect(native.credentialSlot != OnlineTranscriptionProvider.dashScope.credentialSlot)
+        #expect(!native.requiresHTTPS)
+        #expect(native.requiresAPIKey)
+
         #expect(OnlineTranscriptionProvider.openAI.providerID == "openai")
         #expect(OnlineTranscriptionProvider.openAI.defaultModel == "gpt-transcribe")
         #expect(OnlineTranscriptionProvider.openAI.credentialSlot == .openAI)
