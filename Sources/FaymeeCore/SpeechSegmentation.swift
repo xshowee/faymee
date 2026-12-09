@@ -63,7 +63,7 @@ enum SpeechSegmentation {
     }
 
     /// 窗口内能量最低的 0.1 秒帧的中点（并列时取最早的）
-    private static func quietestPoint(in window: Range<Int>, samples: [Float]) -> Int {
+    static func quietestPoint(in window: Range<Int>, samples: [Float]) -> Int {
         var best = window.lowerBound
         var bestEnergy = Float.infinity
         var k = window.lowerBound

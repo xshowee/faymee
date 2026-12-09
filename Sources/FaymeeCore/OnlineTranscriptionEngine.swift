@@ -11,6 +11,12 @@ public enum OnlineTranscriptionEngine {
         switch provider {
         case .dashScope:
             DashScopeTranscriber(config: config, transport: transport)
+        case .custom where ChatAudioTranscriber.handles(config):
+            ChatAudioTranscriber(
+                config: config,
+                transport: transport,
+                referenceTranscriber: referenceTranscriber
+            )
         case .openAI, .groq, .custom:
             OpenAITranscriber(
                 config: config,
@@ -57,6 +63,8 @@ public enum OnlineTranscriptionEngine {
                 transport: transport,
                 pollInterval: dashScopePollInterval
             )
+        case .custom where ChatAudioTranscriber.handles(config):
+            try await ChatAudioTranscriber.testConnection(config: config, transport: transport)
         case .openAI, .groq, .custom:
             try await OpenAITranscriber.testConnection(
                 config: config,

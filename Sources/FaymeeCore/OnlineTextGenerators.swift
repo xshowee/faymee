@@ -109,7 +109,7 @@ enum OnlineTokenEstimator {
     }
 }
 
-private enum OnlineTextSupport {
+enum OnlineTextSupport {
     static let requestTimeout: TimeInterval = 300
     static let connectionTestTimeout: TimeInterval = 30
     static let connectionTestPrompt = "OK"
