@@ -163,6 +163,74 @@ private let noWords: [String: Any] = ["code": "CLIENT_ERROR", "message": "ASR_RE
         #expect(transport.recordedRequests.count == 1)
     }
 
+    @Test func 不带原因的400_有别的段正常时当作空_全是这样才报错() async throws {
+        let mixed = FakeHTTPTransport { request in
+            guard case let .data(data) = request.body else { throw OnlineAPIError.emptyResponse }
+            return data.count > 600_000
+                ? try .json([:], status: 400)
+                : try .json(reply([("第二段", "。", 1000, 2000)]))
+        }
+        let long = try makeWAV([(200, 0.3), (2, 0), (100, 0.3)])
+        defer { try? FileManager.default.removeItem(at: long) }
+        let sentences = try await DashScopeMultimodalTranscriber(config: makeConfig(), transport: mixed)
+            .transcribe(audio: long, hotwords: []) { _ in }
+        #expect(mixed.recordedRequests.count == 2)
+        #expect(sentences.map(\.text) == ["第二段。"])
+
+        let rejected = FakeHTTPTransport()
+        try rejected.enqueue(json: [:], status: 400)
+        let short = try makeWAV([(2, 0.3)])
+        defer { try? FileManager.default.removeItem(at: short) }
+        await #expect(throws: OnlineAPIError.self) {
+            _ = try await DashScopeMultimodalTranscriber(config: makeConfig(), transport: rejected)
+                .transcribe(audio: short, hotwords: []) { _ in }
+        }
+    }
+
+    @Test func 连接测试发合成人声_合成不了退回提示音_不带原因的400报错() async throws {
+        func sentAudio(_ transport: FakeHTTPTransport) throws -> String? {
+            let body = try #require(transport.recordedRequests.first?.bodyJSONObject())
+            let messages = (body["input"] as? [String: Any])?["messages"] as? [[String: Any]]
+            let part = (messages?.first?["content"] as? [[String: Any]])?.first?["input_audio"] as? [String: Any]
+            return part?["data"] as? String
+        }
+        let speech = Data("speech".utf8)
+        for (synthesized, expected) in [(speech, speech), (nil, ProbeAudio.wavData())] as [(Data?, Data)] {
+            let transport = FakeHTTPTransport()
+            try transport.enqueue(json: reply([("开会", "。", 0, 500)]))
+            try await DashScopeMultimodalTranscriber.testConnection(
+                config: makeConfig(), transport: transport, speech: { synthesized })
+            #expect(try sentAudio(transport) == "data:audio/wav;base64,\(expected.base64EncodedString())")
+        }
+
+        let rejected = FakeHTTPTransport()
+        try rejected.enqueue(json: [:], status: 400)
+        await #expect(throws: OnlineAPIError.self) {
+            try await DashScopeMultimodalTranscriber.testConnection(
+                config: makeConfig(), transport: rejected, speech: { speech })
+        }
+    }
+
+    @Test func 人声WAV文件头与样本() {
+        let data = SpeechProbeAudio.wav(samples: [1, -1], sampleRate: 22_050)
+        #expect(data.count == 48)
+        #expect(data.prefix(4) == Data("RIFF".utf8))
+        #expect(data[24..<28] == Data([0x22, 0x56, 0, 0]))
+        #expect(data.suffix(4) == Data([1, 0, 0xFF, 0xFF]))
+    }
+
+    /// 真实网络：设了 FAYMEE_ONLINE_CONTRACT=1 和网关地址、Key 才跑
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["FAYMEE_ONLINE_CONTRACT"] == "1"
+        && ProcessInfo.processInfo.environment["FAYMEE_NATIVE_BASE_URL"]?.isEmpty == false
+        && ProcessInfo.processInfo.environment["FAYMEE_NATIVE_API_KEY"]?.isEmpty == false))
+    func 真实网关_合成人声连接测试() async throws {
+        let env = ProcessInfo.processInfo.environment
+        #expect(await SpeechProbeAudio.wavData() != nil)
+        try await DashScopeMultimodalTranscriber.testConnection(
+            config: makeConfig(baseURL: env["FAYMEE_NATIVE_BASE_URL"]!, apiKey: env["FAYMEE_NATIVE_API_KEY"]!),
+            transport: URLSessionHTTPTransport())
+    }
+
     @Test func 其他错误和缺逐词时间的响应都抛错() async throws {
         let audio = try makeWAV([(2, 0.3)])
         defer { try? FileManager.default.removeItem(at: audio) }

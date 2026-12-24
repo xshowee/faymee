@@ -7,7 +7,9 @@ import Foundation
 /// - 回逐词时间（毫秒）：非流式响应的 `output.sentence.words` 是整段音频的全部词（`sentence` 只是最后一个
 ///   事件的外壳，`begin_time` 是第一个词的开始），直接按词时间断句，不需要本机参考转写对齐
 /// - 一次只收 < 300 秒音频，识别约为实时长度的 1/4～1/2：整场录音按 `ChunkedAudioUpload` 切段，3 段同时上传
-/// - 一段里没识别到字时接口回 HTTP 400 `ASR_RESPONSE_HAVE_NO_WORDS`，当作这段没有句子
+/// - 一段里没识别到字时接口回 HTTP 400 `ASR_RESPONSE_HAVE_NO_WORDS`，当作这段没有句子。
+///   有的网关（onerouter）丢掉了错误详情，只回 HTTP 400 `{}`，和参数错误分不开：有别的段正常返回时
+///   当作这段没有句子，所有段都这样才报错
 /// - 热词拼成上下文文本放进 system 消息（接口收下了，效果未评估）
 public final class DashScopeMultimodalTranscriber: Transcriber, @unchecked Sendable {
     private let config: OnlineEndpointConfig
@@ -46,31 +48,72 @@ public final class DashScopeMultimodalTranscriber: Transcriber, @unchecked Senda
         let endpoint = try Self.endpointURL(for: config)
         let context = ChatAudioTranscriber.contextText(from: hotwords)
         let config = config, transport = transport
-        return try await ChunkedAudioUpload.transcribe(
+        let tally = ReplyTally()
+        let sentences = try await ChunkedAudioUpload.transcribe(
             audio: audio, concurrency: Self.concurrency, progress: progress
         ) { chunk in
-            let words = try await Self.recognize(
+            let reply = try await Self.recognize(
                 audioData: try Data(contentsOf: chunk.url), format: "m4a", mimeType: "audio/mp4",
                 endpoint: endpoint, context: context, config: config, transport: transport
             )
-            return DashScopeWords.sentences(from: words ?? [])
+            tally.record(reply)
+            guard case let .words(words) = reply else { return [] }
+            return DashScopeWords.sentences(from: words)
         }
+        if tally.onlyUnexplained {
+            throw OnlineAPIError.badRequest(400, "服务端没有说明原因，可能是录音里没有人声，也可能是接口不兼容")
+        }
+        return sentences
     }
 
-    /// 用 1 秒合成探测音频走一次真实请求。探测音没有人声，接口回「没识别到字」也说明地址、密钥和模型都通
+    /// 用一小段合成人声走一次真实请求；合成不了时退回没有人声的提示音。
+    /// 接口明确回「没识别到字」也说明地址、密钥和模型都通
     public static func testConnection(config: OnlineEndpointConfig, transport: any HTTPTransport) async throws {
+        try await testConnection(config: config, transport: transport, speech: SpeechProbeAudio.wavData)
+    }
+
+    static func testConnection(config: OnlineEndpointConfig, transport: any HTTPTransport,
+                               speech: () async -> Data?) async throws {
         try Task.checkCancellation()
         try config.validateReady()
-        _ = try await recognize(
-            audioData: ProbeAudio.wavData(), format: "wav", mimeType: "audio/wav",
-            endpoint: try endpointURL(for: config),
-            context: nil, config: config, transport: transport
+        let endpoint = try endpointURL(for: config)
+        let audio = await speech() ?? ProbeAudio.wavData()
+        let reply = try await recognize(
+            audioData: audio, format: "wav", mimeType: "audio/wav",
+            endpoint: endpoint, context: nil, config: config, transport: transport
         )
+        if case .unexplainedRejection = reply {
+            throw OnlineAPIError.badRequest(400, "服务端没有说明原因，请检查模型和接口是否兼容")
+        }
     }
 
     // MARK: - 请求
 
-    /// 识别一段音频，返回逐词结果；接口说没识别到字时为 nil
+    /// 一段音频的识别结果
+    private enum Reply {
+        case words([DashScopeWords.Word])
+        /// 接口明确说没识别到字
+        case noWords
+        /// HTTP 400 `{}`：没识别到字或参数错误，分不出来
+        case unexplainedRejection
+    }
+
+    /// 记下各段的结果，用来判断是不是所有段都被不明原因地拒绝
+    private final class ReplyTally: @unchecked Sendable {
+        private let lock = NSLock()
+        private var understood = 0
+        private var unexplained = 0
+
+        func record(_ reply: Reply) {
+            lock.withLock {
+                if case .unexplainedRejection = reply { unexplained += 1 } else { understood += 1 }
+            }
+        }
+
+        var onlyUnexplained: Bool { lock.withLock { unexplained > 0 && understood == 0 } }
+    }
+
+    /// 识别一段音频
     private static func recognize(
         audioData: Data,
         format: String,
@@ -79,7 +122,7 @@ public final class DashScopeMultimodalTranscriber: Transcriber, @unchecked Senda
         context: String?,
         config: OnlineEndpointConfig,
         transport: any HTTPTransport
-    ) async throws -> [DashScopeWords.Word]? {
+    ) async throws -> Reply {
         try Task.checkCancellation()
         var messages: [[String: Any]] = []
         if let context {
@@ -101,8 +144,10 @@ public final class DashScopeMultimodalTranscriber: Transcriber, @unchecked Senda
             body: .data(try OnlineTextSupport.encodeJSONObject(body)),
             timeout: requestTimeout
         ))
-        if response.status == 400, String(decoding: response.data, as: UTF8.self).contains(noWordsCode) {
-            return nil
+        if response.status == 400 {
+            let text = String(decoding: response.data, as: UTF8.self)
+            if text.contains(noWordsCode) { return .noWords }
+            if text.filter({ !$0.isWhitespace }) == "{}" { return .unexplainedRejection }
         }
         try response.checkSuccess()
         let json = try OnlineTextSupport.decodeJSONObject(from: response.data)
@@ -115,7 +160,7 @@ public final class DashScopeMultimodalTranscriber: Transcriber, @unchecked Senda
             }
             throw OnlineAPIError.invalidResponse("识别结果缺少逐词时间（output.sentence.words）")
         }
-        return DashScopeWords.parse(rawWords)
+        return .words(DashScopeWords.parse(rawWords))
     }
 }
 
